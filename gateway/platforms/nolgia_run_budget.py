@@ -275,8 +275,10 @@ class RunBudgetGuard:
                 output_tokens=getattr(agent, "session_completion_tokens", 0),
                 cache_read_tokens=getattr(agent, "session_cache_read_tokens", 0),
                 cache_write_tokens=getattr(agent, "session_cache_write_tokens", 0))
+        # A brain billing has no rate for: the agent's own estimate, once it has priced a call (zero
+        # means its price map does not know the route either, and nothing is metered).
         own = getattr(agent, "session_estimated_cost_usd", None)
-        if isinstance(own, (int, float)) and not isinstance(own, bool) and math.isfinite(own) and own >= 0:
+        if isinstance(own, (int, float)) and not isinstance(own, bool) and math.isfinite(own) and own > 0:
             return float(own)
         return None
 
