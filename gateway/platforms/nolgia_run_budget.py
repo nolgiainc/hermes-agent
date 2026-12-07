@@ -176,9 +176,14 @@ def parse_run_budget(body: Any) -> Tuple[Optional[RunBudget], str]:
     max_cost, error = _positive_number(body, "max_cost_usd", whole=False)
     if error:
         return None, error
-    if (ceiling is None and max_cost is None) or not run_budget_enabled():
+    if max_cost is not None:
+        line = max_cost
+    elif ceiling is not None:
+        line = ceiling * CREDIT_BASIS_USD
+    else:
         return None, ""
-    line = max_cost if max_cost is not None else ceiling * CREDIT_BASIS_USD
+    if not run_budget_enabled():
+        return None, ""
     model = body.get("model") if isinstance(body.get("model"), str) else ""
     return RunBudget(line_usd=line, credit_ceiling=int(ceiling) if ceiling is not None else None,
                      model=model.strip()), ""
@@ -248,7 +253,7 @@ class RunBudgetGuard:
     reply: str = ""
     _model: Optional[str] = None
     _turn_start: Optional[int] = None
-    _spent_at_last_call: Optional[float] = None
+    _spent_seen: Optional[float] = None
     _call_costs: List[float] = field(default_factory=list)
 
     def _rate(self, agent: Any) -> Optional[BrainRate]:
@@ -288,21 +293,23 @@ class RunBudgetGuard:
         spent = self.spent(agent)
         if spent is None:
             return None
-        if stage == "model_call":
-            if self._spent_at_last_call is not None and spent - self._spent_at_last_call > 1e-12:
-                self._call_costs.append(spent - self._spent_at_last_call)
-            self._spent_at_last_call = spent
+        # Only model calls move the counters, so what they rose by since the last check is what
+        # the model call(s) in between cost: recorded by whichever check sees it first.
+        if self._spent_seen is not None and spent - self._spent_seen > 1e-12:
+            self._call_costs.append(spent - self._spent_seen)
+        self._spent_seen = spent
+        if stage == "model_call" or "delegate_task" in tool_names:
             estimate = self.next_call_estimate()
         else:
-            estimate = self.next_call_estimate() if "delegate_task" in tool_names else 0.0
+            estimate = 0.0
         if spent + estimate <= self.budget.line_usd + 1e-12:
             return None
         self.stopped = True
         self.reply = stop_reply(made_this_turn(*self._split_turn(messages)))
         logger.info(
             "[nolgia_run_budget] run %s stopped before a %s: spent $%.4f + next step $%.4f > line $%.4f "
-            "(credit_ceiling=%s, brain=%s, calls=%d)", self.run_id, stage, spent, estimate,
-            self.budget.line_usd, self.budget.credit_ceiling, self._model, len(self._call_costs) + 1)
+            "(credit_ceiling=%s, brain=%s, calls metered=%d)", self.run_id, stage, spent, estimate,
+            self.budget.line_usd, self.budget.credit_ceiling, self._model, len(self._call_costs))
         return self.reply
 
     def _split_turn(self, messages: Any) -> Tuple[List[Any], List[Any]]:
