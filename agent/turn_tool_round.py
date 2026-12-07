@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from agent.message_metadata import append_message
 from agent.message_sanitization import coalesce_tool_call_id
+from agent.spend_guard import SKIPPED_TOOL_RESULT, SPEND_LIMIT_EXIT_REASON, emit_spend_stop, spend_guard_stop
 from agent.turn_preflight import compress_after_tool_results
 from agent.turn_tool_validation import validate_tool_calls
 
@@ -150,6 +151,21 @@ def run_tool_round(
     if agent.stream_delta_callback:
         with suppress(Exception):
             agent.stream_delta_callback(None)
+
+    # nolgiainc fork (NOL-2308): a run's spend line (agent.spend_guard, agent/spend_guard.py)
+    # ends the turn before a batch it cannot afford; each skipped call still gets its result.
+    _spend_stop = spend_guard_stop(
+        agent, "tool_call", messages, [tc.function.name for tc in assistant_message.tool_calls])
+    if _spend_stop is not None:
+        from agent.tool_executor import _append_skipped_tool_results
+        _append_skipped_tool_results(
+            agent, messages, assistant_message.tool_calls, effective_task_id,
+            content=SKIPPED_TOOL_RESULT, flush_stage="spend-limit skipped tool result",
+            stop_on_flush_failure=False,
+        )
+        final_response, _turn_exit_reason = _spend_stop, SPEND_LIMIT_EXIT_REASON
+        emit_spend_stop(agent, _spend_stop)
+        return _verdict("break")
 
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
