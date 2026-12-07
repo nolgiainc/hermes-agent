@@ -36,6 +36,7 @@ from agent.surface_switch import (
 from agent.turn_context import PreflightCompressionTimedOut, build_turn_context
 from hermes_cli.observability.shared_metrics_efficiency import record_cache_break, record_prompt_rebuild
 from agent.turn_retry_state import TurnRetryState
+from agent.spend_guard import SPEND_LIMIT_EXIT_REASON, emit_spend_stop, spend_guard_stop
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
@@ -1629,6 +1630,13 @@ def _run_conversation_turn(
         s.active_system_prompt = _sync_failover_system_message(agent, None, s.active_system_prompt)
 
     while (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+        # nolgiainc fork (NOL-2308): a run's spend line (agent.spend_guard, agent/spend_guard.py)
+        # ends the turn before a model call that would pass it. No guard, no change.
+        _spend_stop = spend_guard_stop(agent, "model_call", s.messages)
+        if _spend_stop is not None:
+            s.final_response, s._turn_exit_reason = _spend_stop, SPEND_LIMIT_EXIT_REASON
+            emit_spend_stop(agent, _spend_stop)
+            break
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)

@@ -1485,6 +1485,12 @@ def _nolgia_relay_async_delivery(background_results: bool, workspace_id: str) ->
         return False
 
 
+def _nolgia_run_budget_enabled() -> bool:
+    """The ``run_budget`` capability: whether POST /v1/runs honors a credit ceiling (NOL-2308)."""
+    from gateway.platforms.nolgia_run_budget import run_budget_enabled
+    return run_budget_enabled()
+
+
 def _request_background_results(body: Dict[str, Any]) -> bool:
     """The Nolgia platform's ``background_results`` run flag (nolgia-api AGENT_BACKGROUND_RESULTS):
     true when the platform will file this run's finished background work in its chat session
@@ -3138,6 +3144,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # and tool subprocesses (the nolgia CLI) then authenticate as the causing turn. The
                 # platform relay keys per-user concurrent turn execution on this flag (NOL-207).
                 "nolgia_run_token": True,
+                # POST /v1/runs honors "credit_ceiling" / "max_cost_usd": the run meters its own model
+                # use as billing will and stops before a step that would pass the line (NOL-2308).
+                # False when NOLGIA_RUN_BUDGET=0 switched the guard off.
+                "run_budget": _nolgia_run_budget_enabled(),
                 # Runs execute inside a session-scoped scratch workspace (<base>/session-<id8>/)
                 # enforced as the turn's default cwd/TMPDIR, and POST /v1/runs accepts an optional
                 # "workspace_id" naming the workspace identity explicitly (NOL-414). Reports the

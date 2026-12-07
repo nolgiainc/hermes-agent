@@ -27,6 +27,7 @@ except ImportError:
 
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from gateway.platforms.nolgia_run_budget import parse_run_budget
 
 
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -555,6 +556,8 @@ class _RunLaunch:
     # AGENT_BACKGROUND_RESULTS); see _bind_api_server_session.
     background_results: bool = False
     turn_author: Optional[Dict[str, Any]] = None  # memory-attribution label only; grants nothing
+    # The run's credit ceiling (gateway.platforms.nolgia_run_budget, NOL-2308); None: no line.
+    run_budget: Any = None
 
     @property
     def approval_session_key(self) -> str:
@@ -709,7 +712,12 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     workspace_id, workspace_err = _request_workspace_id(body)
     if workspace_err:
         return _json_error(_openai_error, workspace_err, status=400)
-    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    # The run's credit ceiling (NOL-2308): the Nolgia relay sends credit_ceiling + max_cost_usd with a
+    # priced run, and the run stops before a step that would pass it. Absent: the run is unchanged.
+    run_budget, run_budget_err = parse_run_budget(body)
+    if run_budget_err:
+        return _json_error(_openai_error, run_budget_err, status=400)
+    idempotency_key =request.headers.get("Idempotency-Key", "").strip()
     if len(idempotency_key) > 255 or any(ord(ch) < 33 or ord(ch) > 126 for ch in idempotency_key):
         return _json_error(
             _openai_error, "Idempotency-Key must be 1-255 visible ASCII characters",
@@ -837,7 +845,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get(),
         nolgia_token=nolgia_token, workspace_id=workspace_id,
         background_results=_api_server._request_background_results(body),
-        turn_author=turn_author)
+        turn_author=turn_author, run_budget=run_budget)
     self._activate_admitted_request()
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
@@ -1137,6 +1145,10 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             agent = self._create_agent(
                 stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
                 interim_assistant_callback=_interim_cb, **run.agent_kwargs)
+        # The run's credit ceiling (NOL-2308): the loop asks the guard before each step.
+        budget_guard = run.run_budget.guard(run_id) if run.run_budget is not None else None
+        if budget_guard is not None:
+            agent.spend_guard = budget_guard
         self._active_run_agents[run_id] = agent
         approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
         result, usage, served_runtime = await _submit_api_worker(
@@ -1159,6 +1171,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             extra = dict(fields or {})
             if result.get("pending_steer"):
                 extra["pending_steer"] = result["pending_steer"]
+            if budget_guard is not None:
+                extra["budget"] = budget_guard.report(agent)
             # ``runtime`` rides on both the pollable status and the run.completed event via _finish, in the
             # canonical shape every other api_server surface emits (route_source/requested, cleaned ids).
             requested = {k: run.agent_kwargs.get(f"requested_{k}") for k in ("provider", "model")}
